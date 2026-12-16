@@ -30,7 +30,7 @@ import {
   oauthConfigurationKey,
   oauthAuthorizationErrorMessage,
 } from "@/lib/oauthConnectionValidation";
-import { isOAuthServer } from "@/lib/serverStatus";
+import { getServerAvailability, isOAuthServer } from "@/lib/serverStatus";
 
 // Pagination constants
 const DEFAULT_PAGE_SIZE = 10;
@@ -84,7 +84,7 @@ export function Servers() {
   const refreshKinds = useRef(new Map<string, "oauth" | "manual">());
   const [componentRevisions, setComponentRevisions] = useState<Record<string, number>>({});
   const [componentRefreshErrors, setComponentRefreshErrors] = useState<
-    Record<string, { reason?: string } | undefined>
+    Record<string, { reason?: string; authorizationRequired?: boolean } | undefined>
   >({});
   const selectedSearchServerId = useMemo(() => {
     const queryString = path.split("?")[1] ?? "";
@@ -489,21 +489,41 @@ export function Servers() {
       setComponentRefreshErrors((prev) => ({ ...prev, [id]: undefined }));
       setRefreshingServerIds((prev) => new Set(prev).add(id));
 
-      const name = allServers.find((s) => s.id === id)?.name ?? id;
+      const server = allServers.find((entry) => entry.id === id);
+      const name = server?.name ?? id;
+      const codeGrant = server?.oauthConfig?.grant_type === "authorization_code";
+      const oauthStatus = oauthStatuses[id];
+      const statusUnknown =
+        codeGrant &&
+        (!oauthStatus || oauthStatus.state === "loading" || oauthStatus.state === "unavailable");
+      const availability = codeGrant ? getServerAvailability(server, oauthStatus) : undefined;
+      const authorizationRequired =
+        availability === "authorization_required" || availability === "authorization_expired";
+      const authReason = authorizationRequired
+        ? intl.formatMessage({ id: "mcpServer.status.empty.authRequired" })
+        : undefined;
 
       try {
         const result = await serversApi.refreshTools(id);
 
         if (result && result.success === false) {
+          const reason = authReason ?? (statusUnknown ? undefined : (result.error ?? undefined));
           if (source === "panel") {
             setComponentRefreshErrors((prev) => ({
               ...prev,
-              [id]: { reason: result.error ?? undefined },
+              [id]: { reason, authorizationRequired },
             }));
           } else {
             toast.error(intl.formatMessage({ id: "mcpServer.refresh.errorTitle" }), {
-              description:
-                result.error ?? intl.formatMessage({ id: "mcpServer.refresh.errorTitle" }),
+              description: reason ?? intl.formatMessage({ id: "mcpServer.refresh.errorTitle" }),
+              ...(authorizationRequired
+                ? {
+                    action: {
+                      label: intl.formatMessage({ id: "mcpServer.status.auth.authorize" }),
+                      onClick: () => void handleAuthorize(id),
+                    },
+                  }
+                : {}),
             });
           }
           return;
@@ -579,15 +599,25 @@ export function Servers() {
           return;
         }
         const detail = err instanceof ApiError ? extractApiErrorDetail(err.body) : null;
-        const reason = detail ?? sanitizeError(err);
+        const reason = authReason ?? (statusUnknown ? undefined : (detail ?? sanitizeError(err)));
         if (source === "panel") {
-          setComponentRefreshErrors((prev) => ({ ...prev, [id]: { reason } }));
+          setComponentRefreshErrors((prev) => ({
+            ...prev,
+            [id]: { reason, authorizationRequired },
+          }));
         } else {
           toast.error(intl.formatMessage({ id: "mcpServer.refresh.errorTitle" }), {
-            description: intl.formatMessage(
-              { id: "mcpServer.refresh.error" },
-              { name, detail: reason },
-            ),
+            description: reason
+              ? intl.formatMessage({ id: "mcpServer.refresh.error" }, { name, detail: reason })
+              : undefined,
+            ...(authorizationRequired
+              ? {
+                  action: {
+                    label: intl.formatMessage({ id: "mcpServer.status.auth.authorize" }),
+                    onClick: () => void handleAuthorize(id),
+                  },
+                }
+              : {}),
           });
         }
       } finally {
@@ -601,7 +631,7 @@ export function Servers() {
         }
       }
     },
-    [allServers, intl, patchServer],
+    [allServers, intl, patchServer, oauthStatuses, handleAuthorize],
   );
 
   const handleViewDetails = useCallback((id: string) => {
